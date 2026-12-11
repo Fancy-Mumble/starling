@@ -467,7 +467,9 @@ invite leaves everybody it already admitted connected, and admits nobody after.
 
 ### Health
 
-`GET /v1/health`, scope `server-config:read`. The route a dashboard polls.
+`GET /v1/health`, scope `server-config:read`. The route a dashboard polls, and
+the one route not written to the audit trail, since a record per poll would
+bury every real action. `live` and `stale` are this process's `/livez`.
 
 It is a read of a snapshot, not a sweep: the `health` collector polls every
 service once every few seconds for everybody, so ten viewers cost what one does.
@@ -479,7 +481,7 @@ service once every few seconds for everybody, so ten viewers cost what one does.
              "warning":0,"unreachable":0,"worst_latency_us":812,
              "slowest":"metadata","busiest_percent":4,"busiest":"text",
              "rejected":0}],
- "disabled":[],
+ "disabled":[], "live":true, "stale":[],
  "services":[{"service":"userdata","state":"ready","latency_us":140,"error":"",
               "gates":[{"name":"schema","state":"ready"}],
               "load":[{"name":"inflight","used":0,"peak":3,

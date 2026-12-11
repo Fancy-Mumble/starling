@@ -186,6 +186,31 @@ async fn admit(
     scope: &str,
     action: &str,
 ) -> Result<String, (StatusCode, Json<ApiError>)> {
+    let subject = admit_unrecorded(api, headers, scope, action).await?;
+    // Recorded before the action is performed, and a failure to record refuses
+    // the request outright.
+    let record = AuditRecord {
+        subject: subject.clone(),
+        action: action.to_owned(),
+        outcome: "accepted".to_owned(),
+    };
+    if let Err(error) = api.record(&record).await {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("the action was not recorded and so did not happen: {error}"),
+        ));
+    }
+    Ok(subject)
+}
+
+/// Identify and authorise, without an audit record: for a read polled often
+/// enough that recording it would drown the trail.
+async fn admit_unrecorded(
+    api: &OperatorApi,
+    headers: &HeaderMap,
+    scope: &str,
+    action: &str,
+) -> Result<String, (StatusCode, Json<ApiError>)> {
     let header = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok());
@@ -214,20 +239,6 @@ async fn admit(
         return Err(refuse(
             StatusCode::FORBIDDEN,
             &format!("this identity does not hold {scope}"),
-        ));
-    }
-
-    // Recorded before the action is performed, and a failure to record refuses
-    // the request outright.
-    let record = AuditRecord {
-        subject: identity.subject.clone(),
-        action: action.to_owned(),
-        outcome: "accepted".to_owned(),
-    };
-    if let Err(error) = api.record(&record).await {
-        return Err(refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &format!("the action was not recorded and so did not happen: {error}"),
         ));
     }
     Ok(identity.subject)
@@ -1671,7 +1682,10 @@ async fn get_health(
     use starling_proto_fancy::health::health_overview_client::HealthOverviewClient;
     use starling_proto_fancy::health::{OverviewRequest, State as HealthState};
 
-    let _ = admit(&api, &headers, "server-config:read", "GET /v1/health").await?;
+    // Not audited: a dashboard polls this every few seconds, and a record per
+    // poll would bury every real action in the trail. Still authenticated and
+    // scoped, and still logged when refused.
+    let _ = admit_unrecorded(&api, &headers, "server-config:read", "GET /v1/health").await?;
     let channel = api
         .resolver()
         .channel("health")
@@ -1741,6 +1755,16 @@ async fn get_health(
             }))
             .collect::<Vec<_>>(),
         "disabled": overview.disabled,
+        // This process's `/livez`, for a dashboard that cannot reach it. Under
+        // `--all-in-one` that is every service's background task and every
+        // gateway attachment.
+        "live": api.health().is_live(),
+        "stale": api
+            .health()
+            .stale()
+            .into_iter()
+            .map(|(name, age)| serde_json::json!({ "name": name, "seconds": age.as_secs() }))
+            .collect::<Vec<_>>(),
         "services": overview
             .services
             .iter()
