@@ -220,7 +220,9 @@ mod tests {
     use std::sync::Arc;
 
     use starling_proto_fancy::control::client_plane_client::ClientPlaneClient;
-    use starling_proto_fancy::control::{ClientEvent, GatewayHello, client_event};
+    use starling_proto_fancy::control::{
+        ClientEvent, Frame, GatewayHello, ServerAction, client_event,
+    };
     use tokio::sync::mpsc;
 
     use super::{DRAIN_GRACE, serve_routes};
@@ -380,5 +382,121 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    /// Answers every frame with an empty one of the same type.
+    struct Echo;
+
+    impl ClientService for Echo {
+        async fn frame(&self, inbound: Inbound) -> Actions {
+            vec![crate::plane::to_conn(
+                inbound.conn,
+                inbound.type_id,
+                Vec::new(),
+            )]
+        }
+    }
+
+    fn frame(payload: usize) -> ClientEvent {
+        ClientEvent {
+            event: Some(client_event::Event::Frame(Frame {
+                conn: 1,
+                r#type: 11,
+                payload: vec![b'x'; payload],
+                session: 1,
+            })),
+        }
+    }
+
+    /// An `Echo` served and attached to, as a gateway attaches.
+    async fn attach_echo(
+        name: &'static str,
+    ) -> (
+        mpsc::Sender<ClientEvent>,
+        tonic::Streaming<ServerAction>,
+        Shutdown,
+    ) {
+        let broker = Broker::new();
+        let shutdown = Shutdown::new();
+        let transport = transport::in_process(name);
+        let routes = tonic::service::Routes::default()
+            .add_service(Plane::new(Arc::new(Echo), Fanout::default(), name).into_server());
+        drop(tokio::spawn({
+            let broker = broker.clone();
+            let shutdown = shutdown.clone();
+            let transport = Arc::clone(&transport);
+            async move {
+                serve_routes(
+                    name,
+                    transport.as_ref(),
+                    &broker,
+                    routes,
+                    &Pressure::new(),
+                    shutdown,
+                )
+                .await
+            }
+        }));
+        while !broker.has(name) {
+            tokio::task::yield_now().await;
+        }
+        let channel = transport.connect(name, &broker).expect("dial");
+        let (events, stream) = mpsc::channel::<ClientEvent>(4);
+        events
+            .send(ClientEvent {
+                event: Some(client_event::Event::Hello(GatewayHello {
+                    gateway_id: "gw-test".to_owned(),
+                    instance: 1,
+                })),
+            })
+            .await
+            .expect("hello");
+        let attached = ClientPlaneClient::new(channel)
+            .max_decoding_message_size(usize::MAX)
+            .attach(tokio_stream::wrappers::ReceiverStream::new(stream))
+            .await
+            .expect("attach")
+            .into_inner();
+        (events, attached, shutdown)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_frame_over_four_mib_is_handled_and_the_attachment_lives_on() {
+        // The 2026-12-10 outage: one 5 MiB text message, which the gateway
+        // accepts, failed tonic's default 4 MiB decode and chat was gone for
+        // everyone until a restart.
+        let (events, mut attached, shutdown) = attach_echo("big").await;
+        for size in [5 * 1024 * 1024, 16] {
+            events.send(frame(size)).await.expect("send");
+            let answer =
+                tokio::time::timeout(std::time::Duration::from_secs(5), attached.message())
+                    .await
+                    .expect("the service must answer");
+            assert!(
+                matches!(answer, Ok(Some(_))),
+                "a {size}-byte frame was not answered: {answer:?}"
+            );
+        }
+        shutdown.drain();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attachment_that_cannot_be_read_ends_so_the_gateway_redials() {
+        // The other half of the outage. With the inbound stream broken, the
+        // push forwarder kept the response open, so the gateway never saw an
+        // end and wrote into an attachment nobody read.
+        let (events, mut attached, shutdown) = attach_echo("ended").await;
+        events
+            .send(frame(crate::plane::MAX_CLIENT_EVENT + 1))
+            .await
+            .expect("send");
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), attached.message())
+            .await
+            .expect("the response stream must end rather than hang");
+        assert!(
+            !matches!(ended, Ok(Some(_))),
+            "expected an end, got {ended:?}"
+        );
+        shutdown.drain();
     }
 }

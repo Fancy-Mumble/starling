@@ -293,6 +293,10 @@ pub async fn dispatch<S: ClientService>(service: &S, inbound: Inbound) -> Action
     service.frame(inbound).await
 }
 
+/// The largest `ClientEvent` a service decodes: the biggest frame the gateway
+/// accepts from a client, plus room for the envelope.
+pub const MAX_CLIENT_EVENT: usize = starling_proto::codec::MAX_PAYLOAD_SIZE as usize + 64 * 1024;
+
 /// The gRPC adapter: [`ClientService`] in, `ClientPlane` out.
 #[derive(Debug)]
 pub struct Plane<S> {
@@ -319,8 +323,12 @@ impl<S: ClientService> Plane<S> {
 
     /// The gRPC server to register in a service's routes.
     #[must_use]
+    ///
+    /// Decodes as much as a client may send. At tonic's 4 MiB default, a 5 MiB
+    /// text message the gateway accepted failed the decode and took the whole
+    /// attachment with it, for every client on that gateway.
     pub fn into_server(self) -> ClientPlaneServer<Self> {
-        ClientPlaneServer::new(self)
+        ClientPlaneServer::new(self).max_decoding_message_size(MAX_CLIENT_EVENT)
     }
 }
 
@@ -346,25 +354,7 @@ impl<S: ClientService> ClientPlane for Plane<S> {
         // Two producers into one stream: replies to this gateway's frames, and
         // pushes addressed to whatever sessions it happens to hold.
         let replies = tx.clone();
-        drop(tokio::spawn(async move {
-            let mut gateway = String::new();
-            let mut scope = 0_u32;
-            while let Some(event) = inbound.next().await {
-                let Ok(event) = event else { break };
-                let actions = handle(&service, event, &mut gateway, &mut scope, name).await;
-                for action in actions {
-                    if replies.send(Ok(action)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-            // Losing the attachment is how a service stops receiving anything
-            // at all, and it is silent from the client's side: frames simply
-            // stop being answered.
-            tracing::info!(service = name, %gateway, "gateway detached");
-        }));
-
-        drop(tokio::spawn(async move {
+        let forwarder = tokio::spawn(async move {
             let mut pushes = pushes;
             let mut lagged = 0_u64;
             loop {
@@ -393,6 +383,38 @@ impl<S: ClientService> ClientPlane for Plane<S> {
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
+        });
+
+        drop(tokio::spawn(async move {
+            let mut gateway = String::new();
+            let mut scope = 0_u32;
+            while let Some(event) = inbound.next().await {
+                let event = match event {
+                    Ok(event) => event,
+                    // Told to the gateway, so its attachment ends and it
+                    // redials. A frame over the decode limit lands here.
+                    Err(status) => {
+                        tracing::warn!(service = name, %gateway, %status, "gateway stream failed");
+                        let _ = replies.send(Err(status)).await;
+                        break;
+                    }
+                };
+                let actions = handle(&service, event, &mut gateway, &mut scope, name).await;
+                for action in actions {
+                    if replies.send(Ok(action)).await.is_err() {
+                        forwarder.abort();
+                        return;
+                    }
+                }
+            }
+            // The forwarder holds the other sender: left running, the response
+            // stream never ends, and the gateway goes on writing into an
+            // attachment nobody reads, with no reason to redial.
+            forwarder.abort();
+            // Losing the attachment is how a service stops receiving anything
+            // at all, and it is silent from the client's side: frames simply
+            // stop being answered.
+            tracing::info!(service = name, %gateway, "gateway detached");
         }));
 
         Ok(Response::new(Box::pin(
