@@ -73,6 +73,9 @@ pub struct ServiceContext {
     pub shutdown: Shutdown,
     /// The in-process switchboard, used only under `--all-in-one`.
     pub broker: Broker,
+    /// How to ask for one service to be restarted. `None` unless the
+    /// composition can do it, which is only under `--all-in-one`.
+    pub control: Option<crate::control::ServiceControl>,
 }
 
 impl ServiceContext {
@@ -98,6 +101,13 @@ impl ServiceContext {
         // every reader of the channel tree asks it for them.
         self.resolver = self.resolver.clone().following(cell.clone());
         self.live = cell;
+        self
+    }
+
+    /// Let this service ask for a restart of another, through `control`.
+    #[must_use]
+    pub fn with_control(mut self, control: crate::control::ServiceControl) -> Self {
+        self.control = Some(control);
         self
     }
 
@@ -271,6 +281,7 @@ pub fn context(
         logger,
         shutdown,
         broker,
+        control: None,
         config,
     }
 }
@@ -295,7 +306,7 @@ pub async fn run<S: Serve>(ctx: ServiceContext) -> Result<(), ServiceError> {
     // Now it is restarted with backoff, and a service that cannot stay up stops
     // claiming to be live, which is what makes systemd or Kubernetes act.
     ctx.health
-        .heartbeat(BACKGROUND_HEARTBEAT, background_max_age::<S>());
+        .heartbeat(&background_heartbeat(&ctx.name), background_max_age::<S>());
     let mut background = Background(tokio::spawn({
         let service = Arc::clone(&service);
         let ctx = ctx.clone();
@@ -414,11 +425,16 @@ fn panic_message(error: tokio::task::JoinError) -> String {
         .unwrap_or_else(|| "a payload that is not a string".to_owned())
 }
 
-/// The heartbeat a supervised background task keeps fresh.
+/// The heartbeat `service`'s supervised background task keeps fresh.
 ///
-/// One name, not one per service, because a process holds one service's
-/// background task and the liveness answer is about the process.
-const BACKGROUND_HEARTBEAT: &str = "background";
+/// One per service. Under `--all-in-one` every service shares one `Health`, and
+/// a single shared name was one entry registered by all of them: the first
+/// service to drain or return forgot it for everyone, and `/livez` could not
+/// say whose task had stopped.
+#[must_use]
+pub fn background_heartbeat(service: &str) -> String {
+    format!("{service} background task")
+}
 
 /// How long a background task may go without beating before this process is
 /// not live.
@@ -426,9 +442,10 @@ const BACKGROUND_HEARTBEAT: &str = "background";
 /// A service whose `run` is a sweep on a five-minute timer is not late at four
 /// minutes, so this is deliberately generous: it exists to catch a task that is
 /// *gone*, and a tighter bound would restart a healthy server on a busy
-/// machine. The supervisor beats it on every restart as well as through the
-/// task, so a service restarting in a loop stays live until it exceeds
-/// `MAX_RESTARTS`, where a *count* rather than a clock is the right signal.
+/// machine. The supervisor beats it on a quarter of this period for as long as
+/// the task is running, and on every restart, so a service restarting in a loop
+/// stays live until it exceeds `MAX_RESTARTS`, where a *count* rather than a
+/// clock is the right signal.
 fn background_max_age<S: Serve>() -> std::time::Duration {
     let _ = std::marker::PhantomData::<S>;
     std::time::Duration::from_secs(600)
@@ -456,21 +473,41 @@ const RESTART_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(
 /// `panic = "abort"` there is nothing to catch in a release build, and under
 /// test the join in `run` above reports it.
 async fn supervise<S: Serve>(service: Arc<S>, ctx: ServiceContext) -> Result<(), ServiceError> {
+    let heartbeat = background_heartbeat(&ctx.name);
+    // Beaten while the task runs, not only when it starts. Nothing a `run`
+    // does beats it, so a heartbeat beaten only at start went stale ten
+    // minutes into every healthy process, and `/livez` said "not live" for
+    // the rest of its life.
+    let every = ctx
+        .health
+        .max_age(&heartbeat)
+        .map_or(std::time::Duration::from_secs(30), |age| age / 4)
+        .max(std::time::Duration::from_millis(1));
     let mut backoff = RESTART_BACKOFF;
     for attempt in 0..=MAX_RESTARTS {
-        ctx.health.beat(BACKGROUND_HEARTBEAT);
-        let result = Arc::clone(&service).run(ctx.clone()).await;
+        ctx.health.beat(&heartbeat);
+        let result = {
+            let running = Arc::clone(&service).run(ctx.clone());
+            tokio::pin!(running);
+            let mut beat = tokio::time::interval(every);
+            loop {
+                tokio::select! {
+                    result = &mut running => break result,
+                    _ = beat.tick() => ctx.health.beat(&heartbeat),
+                }
+            }
+        };
 
         let Err(error) = result else {
             // Returned on purpose, which for every service here means the
             // drain. Nothing left to keep alive.
-            ctx.health.forget_heartbeat(BACKGROUND_HEARTBEAT);
+            ctx.health.forget_heartbeat(&heartbeat);
             return Ok(());
         };
 
         // A drain that surfaced as an error is still a drain.
         if ctx.shutdown.is_draining() {
-            ctx.health.forget_heartbeat(BACKGROUND_HEARTBEAT);
+            ctx.health.forget_heartbeat(&heartbeat);
             return Ok(());
         }
 
@@ -498,7 +535,7 @@ async fn supervise<S: Serve>(service: Arc<S>, ctx: ServiceContext) -> Result<(),
 
         tokio::select! {
             () = ctx.shutdown.wait() => {
-                ctx.health.forget_heartbeat(BACKGROUND_HEARTBEAT);
+                ctx.health.forget_heartbeat(&heartbeat);
                 return Ok(());
             }
             () = tokio::time::sleep(backoff) => {}
@@ -824,8 +861,10 @@ mod tests {
             runs: Arc::clone(&runs),
         });
 
-        ctx.health
-            .heartbeat(BACKGROUND_HEARTBEAT, std::time::Duration::from_secs(600));
+        ctx.health.heartbeat(
+            &background_heartbeat(&ctx.name),
+            std::time::Duration::from_secs(600),
+        );
         let supervised = tokio::spawn({
             let ctx = ctx.clone();
             async move { supervise(service, ctx).await }
@@ -866,7 +905,7 @@ mod tests {
         // which a paused tokio clock does not move, and the staleness rule
         // itself is tested in `crate::health`.
         ctx.health
-            .heartbeat(BACKGROUND_HEARTBEAT, std::time::Duration::ZERO);
+            .heartbeat(&background_heartbeat(&ctx.name), std::time::Duration::ZERO);
         let result = supervise(service, ctx.clone()).await;
 
         assert!(result.is_err(), "the supervisor must give up and say so");
@@ -883,9 +922,39 @@ mod tests {
         );
         assert_eq!(
             ctx.health.stale().first().map(|(name, _)| name.as_str()),
-            Some(BACKGROUND_HEARTBEAT),
+            Some(background_heartbeat(&ctx.name).as_str()),
             "and must name what stopped"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_that_is_still_running_stays_live_past_its_max_age() {
+        // Prod reported "background: no heartbeat for 616133s" for a week:
+        // the heartbeat was beaten when a task started and never again, so
+        // every healthy process failed liveness ten minutes after boot.
+        let ctx = ctx("steady");
+        let service = Arc::new(Flaky {
+            failures: std::sync::atomic::AtomicU32::new(0),
+            runs: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        });
+        ctx.health.heartbeat(
+            &background_heartbeat(&ctx.name),
+            std::time::Duration::from_millis(80),
+        );
+        let supervised = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { supervise(service, ctx).await }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            ctx.health.is_live(),
+            "a task that is running must keep its heartbeat fresh: {:?}",
+            ctx.health.stale()
+        );
+
+        ctx.shutdown.drain();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervised).await;
     }
 
     #[tokio::test]
@@ -897,8 +966,10 @@ mod tests {
             failures: std::sync::atomic::AtomicU32::new(0),
             runs: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         });
-        ctx.health
-            .heartbeat(BACKGROUND_HEARTBEAT, std::time::Duration::from_millis(1));
+        ctx.health.heartbeat(
+            &background_heartbeat(&ctx.name),
+            std::time::Duration::from_millis(1),
+        );
 
         ctx.shutdown.drain();
         assert!(supervise(service, ctx.clone()).await.is_ok());

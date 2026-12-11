@@ -19,6 +19,7 @@ use starling_proto_fancy::control::{
 };
 use starling_runtime::breaker::Breaker;
 use starling_runtime::channel::Resolver;
+use starling_runtime::health::Health;
 use starling_runtime::ids::now_ms;
 use starling_runtime::metrics::Metrics;
 use starling_runtime::tier::Tier;
@@ -318,6 +319,8 @@ pub struct AttachContext {
     /// `gateway.default_deadline`. It bounds *opening* the attachment, not the
     /// attachment: see the private `run_attachment`.
     pub default_deadline: std::time::Duration,
+    /// Where each attachment proves it is still being read.
+    pub health: Health,
 }
 
 /// Dial `service`, then pump it until the stream ends, forever.
@@ -340,6 +343,7 @@ async fn run_attachment(
     breaker: Breaker,
     ctx: AttachContext,
 ) {
+    let heartbeat = Heartbeat::register(&ctx.health, &service);
     loop {
         let channel = match ctx.resolver.channel(&service) {
             Ok(channel) => channel,
@@ -399,12 +403,30 @@ async fn run_attachment(
         tracing::info!(service = %service, "attached");
 
         let mut actions = response.into_inner();
+        let mut beat = tokio::time::interval(ATTACHMENT_BEAT);
         loop {
             tokio::select! {
+                // Beaten only from here, so the heartbeat goes stale while the
+                // service is unreachable and while this loop is stuck below.
+                _ = beat.tick() => heartbeat.beat(),
                 event = events.recv() => {
                     let Some(event) = event else { return };
-                    if relay.send(event).await.is_err() {
-                        break;
+                    // Bounded. A service that stopped reading its end leaves
+                    // this send waiting forever, and every frame for it with
+                    // it: prod's chat outage of 2026-12-10, a day long because
+                    // nothing here noticed. Redialling is the cure.
+                    match tokio::time::timeout(RELAY_STALL, relay.send(event)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            tracing::warn!(
+                                service = %service,
+                                stall = ?RELAY_STALL,
+                                "the service stopped reading its attachment; redialling"
+                            );
+                            breaker.failed(now_ms());
+                            break;
+                        }
                     }
                 }
                 action = actions.message() => {
@@ -422,6 +444,56 @@ async fn run_attachment(
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+}
+
+/// How often a working attachment beats.
+const ATTACHMENT_BEAT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long an attachment may go unbeaten before the process is not live.
+///
+/// Long enough to ride out a service restart, which redials in about a second,
+/// and a slow start, where services build before anything attaches.
+const ATTACHMENT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long one event may wait for room in the attachment before the gateway
+/// decides the service is no longer reading it.
+const RELAY_STALL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The liveness entry for one service's attachment, gone when the attachment is.
+///
+/// Dropped when `run_attachment` ends, including by abort, so detaching a
+/// service or draining the gateway does not leave a heartbeat to go stale.
+struct Heartbeat {
+    health: Health,
+    name: String,
+}
+
+impl Heartbeat {
+    fn register(health: &Health, service: &str) -> Self {
+        let name = attachment_heartbeat(service);
+        health.heartbeat(&name, ATTACHMENT_MAX_AGE);
+        Self {
+            health: health.clone(),
+            name,
+        }
+    }
+
+    fn beat(&self) {
+        self.health.beat(&self.name);
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.health.forget_heartbeat(&self.name);
+    }
+}
+
+/// The heartbeat name for the gateway's attachment to `service`, as `/livez`
+/// shows it.
+#[must_use]
+fn attachment_heartbeat(service: &str) -> String {
+    format!("gateway attachment to {service}")
 }
 
 /// Apply one action from a service to the clients this gateway holds.
@@ -692,6 +764,7 @@ mod tests {
             breaker_failures: 5,
             breaker_cooldown_ms: 10_000,
             default_deadline: std::time::Duration::from_secs(5),
+            health: Health::new(),
         }
     }
 
@@ -801,6 +874,28 @@ mod tests {
                 "SessionUp's epoch is the one in force"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_attachment_is_watched_by_liveness_until_it_is_detached() {
+        // An attachment that stops working must be able to fail `/livez`, and
+        // one that was removed on purpose must not.
+        let attachments = Attachments::new();
+        let ctx = ctx();
+        let name = attachment_heartbeat("text");
+
+        let _ = attachments.reconcile(&wanted(&[("text", Tier::Core)]), &ctx);
+        tokio::task::yield_now().await;
+        assert!(ctx.health.max_age(&name).is_some(), "registered on attach");
+
+        let _ = attachments.reconcile(&wanted(&[]), &ctx);
+        for _ in 0..100 {
+            if ctx.health.max_age(&name).is_none() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("a detached service's heartbeat must be forgotten");
     }
 
     #[tokio::test]

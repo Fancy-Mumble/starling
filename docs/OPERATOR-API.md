@@ -498,6 +498,28 @@ rounding at the source destroys the difference between "fast" and "not
 measured". `capacity: 0` means nothing declares a limit, so show `used` and
 `peak` as counts and invent no percentage.
 
+### Restarting one service
+
+`POST /v1/services/{name}/restart`, scope `*`. Under `--all-in-one`, drains one
+service and starts a fresh instance in its place. Clients stay connected; the
+gateway reattaches to the new instance within about a second. Answers once the
+replacement has started, not once it is warm: ask `/readyz` for that.
+
+| Status | Meaning |
+|---|---|
+| `200` | `{"service":"text","restarted":true}` |
+| `404` | no service by that name runs in this process |
+| `409` | `gateway` or `operator-api` (restart the process instead), or a restart of it is already under way |
+| `501` | not `--all-in-one`: a service's process is the orchestrator's to restart |
+| `504` | the old instance has not stopped within 60 s; the restart continues |
+
+### Probes
+
+`/livez` fails, naming what stopped, when a service's background task has
+stopped and will not come back, or when the gateway has not had a working
+attachment to a service for two minutes. A gateway whose service stops reading
+its attachment for 15 s redials it. `/readyz` fails while a cache is warming.
+
 ### The audit log
 
 `GET /v1/log`, scope `audit:read`. murmur's `getLog`, served from the `audit`
@@ -698,6 +720,7 @@ answers 401, WebTransport logs and hangs up. Check a token against
 |---|---|
 | `oidc`, `jwt` | refuse every request; no JWKS client |
 | `POST /v1/whoami` | requires the literal `*` scope |
+| `POST /v1/services/{name}/restart` | requires the literal `*` scope; `--all-in-one` only |
 | `GET /v1/accounts` | 200 accounts, no cursor; `?name=` swallows a transport failure as `[]` |
 | `GET /v1/bans` | omits `address`, `prefix_len`, `cert_hash` |
 | `GET /v1/log` | no `before` cursor |

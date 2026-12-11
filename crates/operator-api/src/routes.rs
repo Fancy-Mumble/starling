@@ -92,6 +92,9 @@ pub fn router(api: Arc<OperatorApi>) -> Router {
         // How the server is, collected by the `health` service. The route a
         // dashboard polls; `/healthz` above stays a bare liveness probe.
         .route("/v1/health", get(get_health))
+        // One service of an all-in-one process, stopped and started again
+        // without dropping every client the way a process restart does.
+        .route("/v1/services/{name}/restart", post(restart_service))
         // The read side a channel viewer needs. Ice served this on the C++
         // server (`getChannels`, `getUsers`) and Starling has no Ice at all
         // (`docs/GAP-ANALYSIS.md` S6), so without these a viewer has no way to
@@ -1437,6 +1440,54 @@ async fn get_livez(State(api): State<Arc<OperatorApi>>) -> (StatusCode, String) 
         body.push_str(&format!("{name}: no heartbeat for {}s\n", age.as_secs()));
     }
     (StatusCode::SERVICE_UNAVAILABLE, body)
+}
+
+/// How long a restart is waited for before the caller is answered anyway.
+///
+/// A drain is bounded (the grace a held stream gets, then a moment for the
+/// background task), so this is only reached by a service that will not stop,
+/// and the restart carries on after the answer.
+const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Restart one service of this process.
+async fn restart_service(
+    State(api): State<Arc<OperatorApi>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    use starling_runtime::control::RestartError;
+
+    let _ = admit(
+        &api,
+        &headers,
+        "*",
+        &format!("POST /v1/services/{name}/restart"),
+    )
+    .await?;
+    let Some(control) = api.control() else {
+        return Err(refuse(
+            StatusCode::NOT_IMPLEMENTED,
+            &RestartError::Unavailable.to_string(),
+        ));
+    };
+    match tokio::time::timeout(RESTART_WAIT, control.restart(&name)).await {
+        Ok(Ok(())) => Ok(Json(
+            serde_json::json!({ "service": name, "restarted": true }),
+        )),
+        Ok(Err(error)) => {
+            let status = match &error {
+                RestartError::Unknown(_) => StatusCode::NOT_FOUND,
+                RestartError::NotRestartable(_) | RestartError::Busy(_) => StatusCode::CONFLICT,
+                RestartError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                RestartError::Unavailable => StatusCode::NOT_IMPLEMENTED,
+            };
+            Err(refuse(status, &error.to_string()))
+        }
+        Err(_) => Err(refuse(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the service has not stopped yet; the restart goes on without this answer",
+        )),
+    }
 }
 
 /// Whether this process has finished warming up.

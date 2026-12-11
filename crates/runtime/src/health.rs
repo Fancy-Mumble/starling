@@ -94,6 +94,18 @@ impl Health {
         }
     }
 
+    /// How old `name` may get, if it is registered.
+    ///
+    /// For whoever beats it on a timer, so the period follows the limit rather
+    /// than being a second number to keep in step with it.
+    #[must_use]
+    pub fn max_age(&self, name: &str) -> Option<Duration> {
+        self.beats
+            .lock()
+            .ok()
+            .and_then(|beats| beats.get(name).map(|beat| beat.max_age))
+    }
+
     /// Stop expecting `name` to beat.
     ///
     /// For a task that ended because it was asked to. Without this, draining

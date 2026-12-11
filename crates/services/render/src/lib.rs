@@ -269,10 +269,10 @@ impl Serve for RenderService {
             ));
         }
 
-        // Declared warming rather than ready: nothing has started a browser
-        // yet, and a service reporting ready before it knows whether it has one
-        // is a service that answers the operator's question wrongly.
-        ctx.health.gate("browser");
+        // No "browser" gate until one has been tried. The browser starts on
+        // the first render, so a gate declared warming here held `/readyz` at
+        // "warming" on every server where nobody had previewed a page yet --
+        // prod for a week -- and taught the operator to ignore the probe.
 
         Ok(Arc::new(Self {
             browser: Mutex::new(None),

@@ -269,6 +269,12 @@ const OPERATIONS: &[(&str, &str, &str, &str)] = &[
         "Upgrade to the live channel: what changed, as it changes",
         "session-view:read",
     ),
+    (
+        "/v1/services/{name}/restart",
+        "post",
+        "Stop one service of an all-in-one process and start it again",
+        "*",
+    ),
     ("/v1/whoami", "post", "Identify the caller", "*"),
 ];
 

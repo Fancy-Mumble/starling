@@ -340,6 +340,7 @@ impl Gateway {
             breaker_failures: self.config.gateway.breaker_failures,
             breaker_cooldown_ms: self.config.gateway.breaker_cooldown.get().as_millis() as u64,
             default_deadline: self.config.gateway.default_deadline.get(),
+            health: self.health.clone(),
         };
         // The first attach: everything the table names is new here.
         let _ = self

@@ -73,6 +73,9 @@ pub struct OperatorApi {
     /// Under `--all-in-one` that is every service, because they share a process
     /// and therefore share the answer to "should this be restarted".
     health: starling_runtime::health::Health,
+    /// How to restart one service of this process; `None` outside
+    /// `--all-in-one`, where a service's process is the orchestrator's.
+    control: Option<starling_runtime::control::ServiceControl>,
 }
 
 impl OperatorApi {
@@ -86,6 +89,12 @@ impl OperatorApi {
     #[must_use]
     pub const fn health(&self) -> &starling_runtime::health::Health {
         &self.health
+    }
+
+    /// How to restart one service, when this process can.
+    #[must_use]
+    pub const fn control(&self) -> Option<&starling_runtime::control::ServiceControl> {
+        self.control.as_ref()
     }
 
     /// Who is asking, from an `Authorization` header.
@@ -315,6 +324,7 @@ impl Serve for OperatorApi {
             events: EventHub::new(),
             logger: ctx.logger.clone(),
             health: ctx.health,
+            control: ctx.control,
         }))
     }
 
@@ -377,6 +387,7 @@ mod tests {
             events: EventHub::new(),
             logger: Logger::null(),
             health: starling_runtime::health::Health::new(),
+            control: None,
         }
     }
 

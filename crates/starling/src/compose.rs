@@ -8,11 +8,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use std::collections::HashMap;
+
 use starling_runtime::config::Config;
+use starling_runtime::control::{Restart, RestartError, ServiceControl};
 use starling_runtime::inproc::Broker;
 use starling_runtime::live::ConfigCell;
 use starling_runtime::log::{Category, LogEvent, LogHandles, LogRuntime, Logger, Severity};
-use starling_runtime::serve::{ServiceError, context};
+use starling_runtime::serve::{ServiceContext, ServiceError, context};
 use starling_runtime::shutdown::Shutdown;
 use starling_runtime::telemetry;
 
@@ -119,29 +122,40 @@ pub(crate) fn all_in_one(arguments: &[String]) -> Result<(), ServiceError> {
             announce_first_start(&config, &broker, &shutdown, &logger, path).await?;
         }
 
+        // Watched while the gateway runs, not only after it stops. A service
+        // task that ended at t=0 used to be noticed at shutdown, as a "did not
+        // stop cleanly" warning however many hours later, with everything that
+        // depended on it failing in between and nothing saying why.
+        //
+        // Nothing here restarts a service by itself or brings the process
+        // down. Which of those is right is a per-service decision and this is
+        // not where it is made. What this does is stop the event being
+        // invisible, and restart a service when an operator asks for it.
+        let mut watch = ServiceWatch::new();
+        let (control, mut restarts) = ServiceControl::channel();
+        let mut services = Services {
+            config: Arc::clone(&config),
+            broker: broker.clone(),
+            logger: logger.clone(),
+            cell: cell.clone(),
+            health: health.clone(),
+            control,
+            shutdown: shutdown.clone(),
+            running: HashMap::new(),
+            restarting: HashMap::new(),
+        };
+
         // Services first, gateway last: the gateway attaches to whatever it
         // finds, and starting it first would mean a reconnect for every one of
         // them. Not a correctness problem (attachments retry) but a second of
         // log noise on every boot is a second of log noise nobody reads after.
-        let mut handles = Vec::new();
         let mut skipped = Vec::new();
         for name in units::names() {
             if !enabled(&config, name) {
                 skipped.push(*name);
                 continue;
             }
-            let ctx = context(
-                name,
-                Arc::clone(&config),
-                broker.clone(),
-                shutdown.clone(),
-                logger.clone(),
-            )
-            .following(cell.clone())
-            .sharing_health(health.clone());
-            if let Some(handle) = units::spawn(name, ctx) {
-                handles.push((*name, handle));
-            }
+            let _ = services.start(name, &mut watch);
         }
 
         // Which services are *not* running is the question behind most "why is
@@ -167,27 +181,15 @@ pub(crate) fn all_in_one(arguments: &[String]) -> Result<(), ServiceError> {
             return Err(ServiceError::service("the gateway could not be started"));
         };
 
-        // Watched while the gateway runs, not only after it stops. A service
-        // task that ended at t=0 used to be noticed at shutdown, as a "did not
-        // stop cleanly" warning however many hours later, with everything that
-        // depended on it failing in between and nothing saying why.
-        //
-        // Watched, deliberately, rather than supervised: nothing here restarts
-        // a service or brings the process down. Which of those is right is a
-        // per-service decision and this is not where it is made. What this does
-        // is stop the event being invisible.
-        let mut watch = ServiceWatch::new();
-        for (name, handle) in handles {
-            let _ = watch.spawn(async move { (name, handle.await) });
-        }
-
         tracing::info!(services = watch.len(), "all-in-one");
         logger.log(
             LogEvent::info(Category::Server, "all services started").with("services", watch.len()),
         );
 
         let watchdog = start_watchdog(&health, &shutdown);
-        let result = run_until_gateway_stops(gateway, &mut watch, &logger).await;
+        let result =
+            run_until_gateway_stops(gateway, &mut watch, &mut services, &mut restarts, &logger)
+                .await;
         if let Some(watchdog) = watchdog {
             watchdog.abort();
         }
@@ -278,6 +280,8 @@ fn start_watchdog(
 async fn run_until_gateway_stops(
     gateway: tokio::task::JoinHandle<Result<(), ServiceError>>,
     watch: &mut ServiceWatch,
+    services: &mut Services,
+    restarts: &mut tokio::sync::mpsc::Receiver<Restart>,
     logger: &Logger,
 ) -> Result<(), ServiceError> {
     let mut gateway = gateway;
@@ -294,10 +298,113 @@ async fn run_until_gateway_stops(
                     Err(error) => Err(ServiceError::service(format!("gateway stopped: {error}"))),
                 };
             }
+            Some(request) = restarts.recv() => services.request(request),
             Some(Ok((name, outcome))) = watch.join_next() => {
-                note_service_end(logger, false, name, outcome);
+                if services.restarting(name) {
+                    // Asked for: only a failure on the way out is news.
+                    note_service_end(logger, true, name, outcome);
+                    services.replace(name, watch);
+                } else {
+                    note_service_end(logger, false, name, outcome);
+                }
             }
         }
+    }
+}
+
+/// The services this process runs, and what it takes to start one again.
+struct Services {
+    config: Arc<Config>,
+    broker: Broker,
+    logger: Logger,
+    cell: ConfigCell,
+    health: starling_runtime::health::Health,
+    control: ServiceControl,
+    /// The process's drain, which every service's own drain follows.
+    shutdown: Shutdown,
+    /// Each running service's own drain, which stops it and nothing else.
+    running: HashMap<&'static str, Shutdown>,
+    /// Restarts waiting for the old instance to stop.
+    restarting: HashMap<&'static str, tokio::sync::oneshot::Sender<Result<(), RestartError>>>,
+}
+
+/// Units an operator may not restart on their own: the gateway, whose end is
+/// the process's, and the operator API, which would be cut off mid-answer.
+const NOT_RESTARTABLE: &[&str] = &["gateway", "operator-api"];
+
+impl Services {
+    fn context(&self, name: &'static str, shutdown: Shutdown) -> ServiceContext {
+        context(
+            name,
+            Arc::clone(&self.config),
+            self.broker.clone(),
+            shutdown,
+            self.logger.clone(),
+        )
+        .following(self.cell.clone())
+        .sharing_health(self.health.clone())
+        .with_control(self.control.clone())
+    }
+
+    /// Start `name` under a drain of its own. Whether it started.
+    fn start(&mut self, name: &'static str, watch: &mut ServiceWatch) -> bool {
+        let own = self.shutdown.child();
+        let Some(handle) = units::spawn(name, self.context(name, own.clone())) else {
+            return false;
+        };
+        let _ = self.running.insert(name, own);
+        let _ = watch.spawn(async move { (name, handle.await) });
+        true
+    }
+
+    /// Begin a restart: drain the running instance. The replacement is started
+    /// when the watch sees the old one end, in [`Self::replace`].
+    fn request(&mut self, request: Restart) {
+        let refusal = if NOT_RESTARTABLE.contains(&request.name.as_str()) {
+            Some(RestartError::NotRestartable(request.name.clone()))
+        } else if self.restarting.contains_key(request.name.as_str()) {
+            Some(RestartError::Busy(request.name.clone()))
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            let _ = request.reply.send(Err(refusal));
+            return;
+        }
+        let Some((&name, own)) = self.running.get_key_value(request.name.as_str()) else {
+            let _ = request.reply.send(Err(RestartError::Unknown(request.name)));
+            return;
+        };
+        self.logger
+            .log(LogEvent::notice(Category::Server, "restarting a service").with("service", name));
+        own.drain();
+        let _ = self.restarting.insert(name, request.reply);
+    }
+
+    /// Whether `name` ended because a restart asked it to.
+    fn restarting(&self, name: &str) -> bool {
+        self.restarting.contains_key(name)
+    }
+
+    /// Start a fresh `name` in place of the one that just ended, and answer
+    /// whoever asked.
+    fn replace(&mut self, name: &'static str, watch: &mut ServiceWatch) {
+        let Some(reply) = self.restarting.remove(name) else {
+            return;
+        };
+        let _ = self.running.remove(name);
+        let outcome = if self.shutdown.is_draining() {
+            Err(RestartError::Failed("the process is draining".to_owned()))
+        } else if self.start(name, watch) {
+            self.logger
+                .log(LogEvent::notice(Category::Server, "service restarted").with("service", name));
+            Ok(())
+        } else {
+            Err(RestartError::Failed(format!(
+                "{name} could not be started again"
+            )))
+        };
+        let _ = reply.send(outcome);
     }
 }
 

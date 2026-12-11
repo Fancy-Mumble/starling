@@ -57,6 +57,27 @@ impl Shutdown {
         notified.await;
     }
 
+    /// A signal that drains with this one, and can also be drained alone.
+    ///
+    /// What lets one service of an all-in-one process be restarted: it is
+    /// handed a child, so draining it stops that service and nothing else,
+    /// while the process drain still reaches it.
+    #[must_use]
+    pub fn child(&self) -> Self {
+        let child = Self::new();
+        let parent = self.clone();
+        let linked = child.clone();
+        drop(tokio::spawn(async move {
+            tokio::select! {
+                () = parent.wait() => linked.drain(),
+                // Drained on its own: nothing left to pass on, and the task
+                // must not outlive the service it was made for.
+                () = linked.wait() => {}
+            }
+        }));
+        child
+    }
+
     /// Raise the drain on `SIGTERM` or `SIGINT`.
     ///
     /// Spawns a task; the handle is deliberately dropped, because the process
@@ -125,5 +146,25 @@ mod tests {
                 .expect("no waiter may be left behind")
                 .expect("task must not panic");
         }
+    }
+
+    #[tokio::test]
+    async fn a_child_drains_with_its_parent_but_not_the_other_way_round() {
+        let parent = Shutdown::new();
+        let first = parent.child();
+        let second = parent.child();
+
+        first.drain();
+        assert!(first.is_draining());
+        assert!(
+            !parent.is_draining(),
+            "a restart must not drain the process"
+        );
+        assert!(!second.is_draining(), "nor its other services");
+
+        parent.drain();
+        tokio::time::timeout(std::time::Duration::from_secs(1), second.wait())
+            .await
+            .expect("the process drain must reach every child");
     }
 }
