@@ -1352,6 +1352,12 @@ struct LogQuery {
     #[serde(default)]
     account: u64,
     #[serde(default)]
+    channel: Option<u32>,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
     limit: u32,
 }
 
@@ -1380,8 +1386,11 @@ async fn get_log(
             until_ms: query.until_ms,
             category: query.category,
             target_account: query.account,
+            target_channel: query.channel,
+            severity: query.severity,
+            text: query.text,
             limit: query.limit,
-            before: Vec::new(),
+            ..QueryRequest::default()
         })
         .await
         .map_err(|status| refuse(StatusCode::BAD_GATEWAY, status.message()))?

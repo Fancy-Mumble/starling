@@ -69,7 +69,30 @@ const SCHEMA: &[Migration<'static>] = &[
             "CREATE INDEX IF NOT EXISTS ix_profile_subject ON audit_profile_snapshot(server_id, subject, kind)",
         ],
     ),
+    Migration::new(
+        // The channel filter, indexed for the same reason the target filter
+        // is: a filter that scans the log is a way to slow the server from a
+        // chat window.
+        "0003_audit_channel",
+        &[
+            "CREATE INDEX IF NOT EXISTS ix_audit_channel ON server_audit(server_id, target_channel, at_ms)",
+        ],
+    ),
 ];
+
+/// `text` for a `LIKE ... ESCAPE '!'` pattern: its own `%`, `_` and `!` match
+/// themselves, not anything. `!` rather than a backslash because SQLite has no
+/// default escape and MySQL treats a backslash in a literal as one already.
+fn like_escaped(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '!' | '%' | '_') {
+            escaped.push('!');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
 
 /// The service.
 #[derive(Debug)]
@@ -556,6 +579,45 @@ impl AuditService {
                 .push(" AND target_account = ")
                 .push_bind(request.target_account as i64);
         }
+        if let Some(channel) = request.target_channel {
+            let _ = query
+                .push(" AND target_channel = ")
+                .push_bind(i64::from(channel));
+        }
+        // Severity is the category's, so it narrows to the categories of
+        // that severity; one no category has matches nothing rather than
+        // everything.
+        if !request.severity.is_empty() {
+            let categories = trail::severity::categories(&request.severity);
+            if categories.is_empty() {
+                let _ = query.push(" AND 1 = 0");
+            } else {
+                let _ = query.push(" AND category IN (");
+                let mut listed = query.separated(", ");
+                for category in categories {
+                    let _ = listed.push_bind(category.to_owned());
+                }
+                let _ = query.push(")");
+            }
+        }
+        // Everything on this chain the server wrote itself.
+        if !request.source.is_empty() && request.source != "server" {
+            let _ = query.push(" AND 1 = 0");
+        }
+        // Bounded by the page and the window like every other filter, but not
+        // by an index: the log is kept for weeks, not years, so a scan of it
+        // is the price of a search box.
+        if !request.text.trim().is_empty() {
+            let pattern = format!("%{}%", like_escaped(&request.text.trim().to_lowercase()));
+            let _ = query
+                .push(" AND (LOWER(action) LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '!' OR LOWER(actor) LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '!' OR LOWER(detail) LIKE ")
+                .push_bind(pattern)
+                .push(" ESCAPE '!')");
+        }
         // Keyset pagination: entries are UUIDv7, so "older than this id" stays
         // a stable position as the log grows underneath the reader.
         if !request.before.is_empty() {
@@ -793,6 +855,10 @@ impl AuditService {
                     category: query.category.clone(),
                     target_account: query.target_account,
                     limit: cursor.page_size(50, 200),
+                    text: query.text.clone(),
+                    severity: query.severity.clone(),
+                    source: query.source.clone(),
+                    target_channel: query.target_channel,
                     // Keyset pagination, so a client pages by handing back the
                     // id of the oldest entry it holds.
                     before: Uuid7::parse(&cursor.before_id)
@@ -826,6 +892,7 @@ impl AuditService {
                             .map(|id| id.to_string())
                             .unwrap_or_default(),
                         at_ms: entry.at_ms,
+                        severity: trail::severity::of(&entry.category).to_owned(),
                         category: entry.category,
                         action: entry.action,
                         actor: entry.actor_name,
@@ -1093,6 +1160,138 @@ mod tests {
             )
             .await;
         assert!(ancient.entries.is_empty(), "until_ms was ignored");
+    }
+
+    #[tokio::test]
+    async fn the_search_box_filters_narrow_the_log() {
+        // Severity, source, channel and free text came from the client and
+        // were dropped on the way in, so every one of them "did nothing".
+        let service = service().await;
+        for entry in [
+            Entry {
+                category: trail::category::BAN.to_owned(),
+                detail: "Banned for 100% spam".to_owned(),
+                ..entry("ban")
+            },
+            Entry {
+                category: trail::category::MOVE.to_owned(),
+                actor_name: "Erik".to_owned(),
+                target_channel: 9,
+                ..entry("move")
+            },
+            Entry {
+                category: trail::category::CONFIG.to_owned(),
+                ..entry("update")
+            },
+        ] {
+            let _ = service.record(1, entry).await;
+        }
+        let ask = |request: QueryRequest| {
+            let service = Arc::clone(&service);
+            async move {
+                service
+                    .query(
+                        1,
+                        &QueryRequest {
+                            limit: 100,
+                            ..request
+                        },
+                    )
+                    .await
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.action)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let warning = ask(QueryRequest {
+            severity: "warning".to_owned(),
+            ..QueryRequest::default()
+        })
+        .await;
+        assert_eq!(warning, ["ban"], "severity is the category's");
+        let critical = ask(QueryRequest {
+            severity: "critical".to_owned(),
+            ..QueryRequest::default()
+        })
+        .await;
+        assert!(
+            critical.is_empty(),
+            "a severity nothing has matches nothing"
+        );
+
+        let server = ask(QueryRequest {
+            source: "server".to_owned(),
+            ..QueryRequest::default()
+        })
+        .await;
+        assert_eq!(server.len(), 3, "everything here is the server's");
+        let client = ask(QueryRequest {
+            source: "client".to_owned(),
+            ..QueryRequest::default()
+        })
+        .await;
+        assert!(client.is_empty());
+
+        let channel = ask(QueryRequest {
+            target_channel: Some(9),
+            ..QueryRequest::default()
+        })
+        .await;
+        assert_eq!(channel, ["move"]);
+
+        let by_actor = ask(QueryRequest {
+            text: "erik".to_owned(),
+            ..QueryRequest::default()
+        })
+        .await;
+        assert_eq!(by_actor, ["move"], "text matches the actor, in any case");
+        let literal = ask(QueryRequest {
+            text: "100%".to_owned(),
+            ..QueryRequest::default()
+        })
+        .await;
+        assert_eq!(literal, ["ban"], "a % in the search is a %");
+        let underscore = ask(QueryRequest {
+            text: "_".to_owned(),
+            ..QueryRequest::default()
+        })
+        .await;
+        assert!(underscore.is_empty(), "and an _ is an _, not any character");
+    }
+
+    #[tokio::test]
+    async fn a_page_says_each_entrys_severity() {
+        let service = service().await;
+        let _ = service
+            .record(
+                1,
+                Entry {
+                    category: trail::category::KICK.to_owned(),
+                    ..entry("kick")
+                },
+            )
+            .await;
+        let actions = service
+            .serve_query(
+                &frame_of(audit_envelope::Body::Query(
+                    starling_proto_fancy::fancy::feature::Query::default(),
+                )),
+                &starling_proto_fancy::fancy::feature::Query::default(),
+                ServiceKind::Audit.outer_type(),
+            )
+            .await;
+        let Some(starling_proto_fancy::control::server_action::Action::Send(send)) =
+            actions[0].action.as_ref()
+        else {
+            panic!("a page is sent");
+        };
+        let envelope = AuditEnvelope::decode(send.payload.as_slice()).expect("an envelope");
+        let Some(audit_envelope::Body::Page(page)) = envelope.body else {
+            panic!("a page");
+        };
+        assert_eq!(page.records[0].severity, "notice");
     }
 
     /// One client frame carrying `body`.

@@ -88,6 +88,43 @@ pub mod category {
     ];
 }
 
+/// How serious an entry of each category is: what the audit tab's severity
+/// column shows and its severity filter selects on.
+///
+/// Derived from the category rather than stored, because every category has
+/// one seriousness: a ban is always worth a look, a move never is. Deriving
+/// it means the entries already on the chain have one too.
+pub mod severity {
+    use super::category;
+
+    /// Routine.
+    pub const INFO: &str = "info";
+    /// A moderator or operator acted.
+    pub const NOTICE: &str = "notice";
+    /// Somebody was shut out.
+    pub const WARNING: &str = "warning";
+
+    /// The severity of an entry of `category`.
+    #[must_use]
+    pub fn of(category: &str) -> &'static str {
+        match category {
+            category::BAN => WARNING,
+            category::KICK | category::ACL | category::CONFIG => NOTICE,
+            _ => INFO,
+        }
+    }
+
+    /// Every category of `severity`; empty for a severity no category has.
+    #[must_use]
+    pub fn categories(severity: &str) -> Vec<&'static str> {
+        category::ALL
+            .iter()
+            .copied()
+            .filter(|category| of(category) == severity)
+            .collect()
+    }
+}
+
 /// One thing worth recording, under construction.
 ///
 /// Built rather than passed as eight arguments, because most callers set three

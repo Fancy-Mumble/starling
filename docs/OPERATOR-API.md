@@ -532,6 +532,9 @@ service's store.
 | `since_ms`, `until_ms` | the window |
 | `category` | one log category |
 | `account` | the target account |
+| `channel` | the target channel |
+| `severity` | `info`, `notice` or `warning`, from the category (a ban is `warning`; a kick, ACL or config change `notice`) |
+| `text` | case-insensitive match in the action, actor or detail |
 | `limit` | how many entries |
 
 ```json
