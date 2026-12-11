@@ -21,6 +21,8 @@ use starling_proto_fancy::userdata::{
     Account, ListRequest, LookupRequest, RegisterRequest, UpdateRequest, lookup_request,
 };
 
+use starling_runtime::log::{Category, LogEvent};
+
 use crate::OperatorApi;
 use crate::art_upload::{Blobs, put_and_name};
 use crate::audit::AuditRecord;
@@ -187,7 +189,19 @@ async fn admit(
     let header = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok());
+    // Refusals are logged, never audited: the audit trail is what was done, and
+    // these were not. Without this a token being guessed left no trace at all.
+    // The credential is never part of the record.
+    let refused = |reason: &str, subject: &str| {
+        api.logger().log(
+            LogEvent::notice(Category::Security, "operator API request refused")
+                .with("action", action.to_owned())
+                .with("reason", reason.to_owned())
+                .with("subject", subject.to_owned()),
+        );
+    };
     let identity = api.identify(header).await.map_err(|refusal| {
+        refused(&refusal.to_string(), "");
         let status = match refusal {
             Refusal::Missing | Refusal::Malformed => StatusCode::UNAUTHORIZED,
             Refusal::Rejected | Refusal::Unscoped => StatusCode::FORBIDDEN,
@@ -196,6 +210,7 @@ async fn admit(
     })?;
 
     if !identity.allows(scope) {
+        refused(&format!("does not hold {scope}"), &identity.subject);
         return Err(refuse(
             StatusCode::FORBIDDEN,
             &format!("this identity does not hold {scope}"),
