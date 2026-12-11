@@ -378,6 +378,8 @@ impl UserdataService {
             Record::new(trail::category::REGISTER, "renamed")
                 .actor(actor_of(inbound.session), String::new())
                 .target_account(id)
+                .target_name(renamed.name.clone())
+                .by_self(false)
                 .detail(renamed.name.clone()),
         );
 
@@ -436,6 +438,8 @@ impl UserdataService {
             Record::new(trail::category::REGISTER, "unregistered")
                 .actor(actor_of(inbound.session), String::new())
                 .target_account(id)
+                .target_name(name.clone())
+                .by_self(false)
                 .detail(name),
         );
     }

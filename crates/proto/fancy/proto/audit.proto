@@ -36,6 +36,11 @@ message Entry {
   Attachment attachment = 13;
   // On the way out: whether a stored copy is still held for this entry.
   bool has_snapshot = 14;
+  // Who it was done to, by name, which a guest has and an account id does not.
+  string target_name = 15;
+  // Whether the actor did it to themselves: a user moving, muting or changing
+  // their own profile. Unset on entries written before this was recorded.
+  optional bool by_self = 16;
 }
 
 message Attachment {

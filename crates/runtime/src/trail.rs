@@ -88,39 +88,54 @@ pub mod category {
     ];
 }
 
-/// How serious an entry of each category is: what the audit tab's severity
-/// column shows and its severity filter selects on.
+/// How serious an entry is: what the audit tab's severity column shows and
+/// its severity filter selects on.
 ///
-/// Derived from the category rather than stored, because every category has
-/// one seriousness: a ban is always worth a look, a move never is. Deriving
-/// it means the entries already on the chain have one too.
+/// Derived, not stored, from the category and whether the actor did it to
+/// themselves. Somebody moving, muting or renaming themselves is routine
+/// whatever it is; the same done to somebody else is a moderator's power used,
+/// and a kick or ban shuts them out. Entries written before self actions were
+/// recorded are graded by category alone.
 pub mod severity {
     use super::category;
 
-    /// Routine.
+    /// Routine: anything somebody did to themselves.
     pub const INFO: &str = "info";
-    /// A moderator or operator acted.
+    /// A moderator or operator acted on somebody or on the server.
     pub const NOTICE: &str = "notice";
     /// Somebody was shut out.
     pub const WARNING: &str = "warning";
 
-    /// The severity of an entry of `category`.
+    /// The severity of an entry of `category`, done by the actor to
+    /// themselves (`Some(true)`), to somebody else (`Some(false)`), or not
+    /// known (`None`, an older entry).
     #[must_use]
-    pub fn of(category: &str) -> &'static str {
-        match category {
-            category::BAN => WARNING,
-            category::KICK | category::ACL | category::CONFIG => NOTICE,
-            _ => INFO,
+    pub fn of(category: &str, by_self: Option<bool>) -> &'static str {
+        match by_self {
+            Some(true) => INFO,
+            Some(false) => match category {
+                category::BAN | category::KICK => WARNING,
+                category::INVITE => INFO,
+                _ => NOTICE,
+            },
+            // Who did what to whom is not known: kicks and bans are never
+            // anybody's own, and the tree, rules and settings belong to
+            // everybody, so those are graded as done to others.
+            None => match category {
+                category::BAN | category::KICK => WARNING,
+                category::CHANNEL | category::ACL | category::CONFIG => NOTICE,
+                _ => INFO,
+            },
         }
     }
 
-    /// Every category of `severity`; empty for a severity no category has.
+    /// Every category that is `severity` when `by_self` is as given.
     #[must_use]
-    pub fn categories(severity: &str) -> Vec<&'static str> {
+    pub fn categories(severity: &str, by_self: Option<bool>) -> Vec<&'static str> {
         category::ALL
             .iter()
             .copied()
-            .filter(|category| of(category) == severity)
+            .filter(|category| of(category, by_self) == severity)
             .collect()
     }
 }
@@ -157,6 +172,20 @@ impl Record {
     pub fn actor(mut self, actor: Actor, name: impl Into<String>) -> Self {
         self.entry.actor = Some(actor);
         self.entry.actor_name = name.into();
+        self
+    }
+
+    /// Who this was done to, by name.
+    #[must_use]
+    pub fn target_name(mut self, name: impl Into<String>) -> Self {
+        self.entry.target_name = name.into();
+        self
+    }
+
+    /// Whether the actor did it to themselves.
+    #[must_use]
+    pub const fn by_self(mut self, by_self: bool) -> Self {
+        self.entry.by_self = Some(by_self);
         self
     }
 

@@ -78,7 +78,89 @@ const SCHEMA: &[Migration<'static>] = &[
             "CREATE INDEX IF NOT EXISTS ix_audit_channel ON server_audit(server_id, target_channel, at_ms)",
         ],
     ),
+    Migration::new(
+        // Who an entry was done to by name, and whether the actor did it to
+        // themselves: what tells a user changing channel from a moderator
+        // dragging them. NULL `by_self` is an entry from before it was known.
+        "0004_audit_target",
+        &[
+            "ALTER TABLE server_audit ADD COLUMN target_name VARCHAR(190) NOT NULL DEFAULT ''",
+            "ALTER TABLE server_audit ADD COLUMN by_self BIGINT NULL",
+        ],
+    ),
 ];
+
+/// Every filter of `request`, as clauses of the statement `query` holds.
+fn push_filters(query: &mut sqlx::QueryBuilder<sqlx::Any>, request: &QueryRequest) {
+    let _ = query
+        .push(" AND at_ms >= ")
+        .push_bind(request.since_ms as i64);
+    if request.until_ms > 0 {
+        let _ = query
+            .push(" AND at_ms <= ")
+            .push_bind(request.until_ms as i64);
+    }
+    if !request.category.is_empty() {
+        let _ = query
+            .push(" AND category = ")
+            .push_bind(request.category.clone());
+    }
+    if request.target_account > 0 {
+        let _ = query
+            .push(" AND target_account = ")
+            .push_bind(request.target_account as i64);
+    }
+    if let Some(channel) = request.target_channel {
+        let _ = query
+            .push(" AND target_channel = ")
+            .push_bind(i64::from(channel));
+    }
+    // Severity is the category's, so it narrows to the categories of
+    // that severity; one no category has matches nothing rather than
+    // everything.
+    if !request.severity.is_empty() {
+        // One branch per thing `by_self` can be, each narrowed to the
+        // categories that are this severity in that case.
+        let _ = query.push(" AND (1 = 0");
+        for (by_self, clause) in [
+            (Some(true), "by_self = 1"),
+            (Some(false), "by_self = 0"),
+            (None, "by_self IS NULL"),
+        ] {
+            let categories = trail::severity::categories(&request.severity, by_self);
+            if categories.is_empty() {
+                continue;
+            }
+            let _ = query.push(" OR (").push(clause).push(" AND category IN (");
+            let mut listed = query.separated(", ");
+            for category in categories {
+                let _ = listed.push_bind(category.to_owned());
+            }
+            let _ = query.push("))");
+        }
+        let _ = query.push(")");
+    }
+    // Everything on this chain the server wrote itself.
+    if !request.source.is_empty() && request.source != "server" {
+        let _ = query.push(" AND 1 = 0");
+    }
+    // Bounded by the page and the window like every other filter, but not
+    // by an index: the log is kept for weeks, not years, so a scan of it
+    // is the price of a search box.
+    if !request.text.trim().is_empty() {
+        let pattern = format!("%{}%", like_escaped(&request.text.trim().to_lowercase()));
+        let _ = query
+            .push(" AND (LOWER(action) LIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!' OR LOWER(actor) LIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!' OR LOWER(detail) LIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!' OR LOWER(target_name) LIKE ")
+            .push_bind(pattern)
+            .push(" ESCAPE '!')");
+    }
+}
 
 /// `text` for a `LIKE ... ESCAPE '!'` pattern: its own `%`, `_` and `!` match
 /// themselves, not anything. `!` rather than a backslash because SQLite has no
@@ -154,7 +236,32 @@ pub fn chain_hash(previous: &[u8], entry: &Entry) -> Vec<u8> {
     hasher.update(entry.target_account.to_be_bytes());
     hasher.update(entry.target_channel.to_be_bytes());
     hasher.update(entry.detail.as_bytes());
+    // Added only when set, so every entry written before these existed
+    // hashes exactly as it did and the chain still verifies.
+    if !entry.target_name.is_empty() || entry.by_self.is_some() {
+        hasher.update(b"\x1ftarget");
+        hasher.update(entry.target_name.as_bytes());
+        hasher.update([match entry.by_self {
+            None => 2_u8,
+            Some(false) => 0,
+            Some(true) => 1,
+        }]);
+    }
     hasher.finalize().to_vec()
+}
+
+/// `by_self` as the store keeps it.
+fn by_self_column(by_self: Option<bool>) -> Option<i64> {
+    by_self.map(i64::from)
+}
+
+/// `by_self` as the store gave it back.
+fn by_self_of(row: &sqlx::any::AnyRow) -> Option<bool> {
+    use sqlx::Row as _;
+    row.try_get::<Option<i64>, _>("by_self")
+        .ok()
+        .flatten()
+        .map(|value| value != 0)
 }
 
 impl AuditService {
@@ -497,7 +604,8 @@ impl AuditService {
         let result = sqlx::query(
             "INSERT INTO server_audit (server_id, id, at_ms, category, action, actor, \
                  target_account, target_channel, detail, expires_at_ms, event_offset, \
-                 prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 prev_hash, entry_hash, target_name, by_self) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(i64::from(scope))
         .bind(id.to_vec())
@@ -512,6 +620,8 @@ impl AuditService {
         .bind(entry.event_offset.map(|offset| offset as i64))
         .bind(previous.as_slice())
         .bind(hash.as_slice())
+        .bind(&entry.target_name)
+        .bind(by_self_column(entry.by_self))
         .execute(self.store.pool())
         .await;
         drop(chain);
@@ -556,68 +666,13 @@ impl AuditService {
         // no operator-supplied text reaches the statement as text.
         let mut query = sqlx::QueryBuilder::<sqlx::Any>::new(
             "SELECT id, at_ms, category, action, actor, target_account, target_channel, \
-                    detail, entry_hash, (SELECT count(*) FROM audit_profile_snapshot s \
+                    detail, entry_hash, target_name, by_self, \
+                    (SELECT count(*) FROM audit_profile_snapshot s \
                     WHERE s.server_id = server_audit.server_id AND s.entry_id = server_audit.id) \
                     AS snapshots FROM server_audit WHERE server_id = ",
         );
         let _ = query.push_bind(i64::from(scope));
-        let _ = query
-            .push(" AND at_ms >= ")
-            .push_bind(request.since_ms as i64);
-        if request.until_ms > 0 {
-            let _ = query
-                .push(" AND at_ms <= ")
-                .push_bind(request.until_ms as i64);
-        }
-        if !request.category.is_empty() {
-            let _ = query
-                .push(" AND category = ")
-                .push_bind(request.category.clone());
-        }
-        if request.target_account > 0 {
-            let _ = query
-                .push(" AND target_account = ")
-                .push_bind(request.target_account as i64);
-        }
-        if let Some(channel) = request.target_channel {
-            let _ = query
-                .push(" AND target_channel = ")
-                .push_bind(i64::from(channel));
-        }
-        // Severity is the category's, so it narrows to the categories of
-        // that severity; one no category has matches nothing rather than
-        // everything.
-        if !request.severity.is_empty() {
-            let categories = trail::severity::categories(&request.severity);
-            if categories.is_empty() {
-                let _ = query.push(" AND 1 = 0");
-            } else {
-                let _ = query.push(" AND category IN (");
-                let mut listed = query.separated(", ");
-                for category in categories {
-                    let _ = listed.push_bind(category.to_owned());
-                }
-                let _ = query.push(")");
-            }
-        }
-        // Everything on this chain the server wrote itself.
-        if !request.source.is_empty() && request.source != "server" {
-            let _ = query.push(" AND 1 = 0");
-        }
-        // Bounded by the page and the window like every other filter, but not
-        // by an index: the log is kept for weeks, not years, so a scan of it
-        // is the price of a search box.
-        if !request.text.trim().is_empty() {
-            let pattern = format!("%{}%", like_escaped(&request.text.trim().to_lowercase()));
-            let _ = query
-                .push(" AND (LOWER(action) LIKE ")
-                .push_bind(pattern.clone())
-                .push(" ESCAPE '!' OR LOWER(actor) LIKE ")
-                .push_bind(pattern.clone())
-                .push(" ESCAPE '!' OR LOWER(detail) LIKE ")
-                .push_bind(pattern)
-                .push(" ESCAPE '!')");
-        }
+        push_filters(&mut query, request);
         // Keyset pagination: entries are UUIDv7, so "older than this id" stays
         // a stable position as the log grows underneath the reader.
         if !request.before.is_empty() {
@@ -653,6 +708,8 @@ impl AuditService {
                 event_offset: None,
                 attachment: None,
                 has_snapshot: row.try_get::<i64, _>("snapshots").unwrap_or_default() > 0,
+                target_name: row.try_get("target_name").unwrap_or_default(),
+                by_self: by_self_of(&row),
             });
         }
         EntryPage {
@@ -667,7 +724,7 @@ impl AuditService {
         use sqlx::Row as _;
         let rows = sqlx::query(
             "SELECT id, at_ms, category, action, actor, target_account, target_channel, \
-                    detail, prev_hash, entry_hash FROM server_audit \
+                    detail, prev_hash, entry_hash, target_name, by_self FROM server_audit \
              WHERE server_id = ? ORDER BY id ASC",
         )
         .bind(i64::from(scope))
@@ -686,6 +743,8 @@ impl AuditService {
                 target_account: row.try_get::<i64, _>("target_account").unwrap_or_default() as u64,
                 target_channel: row.try_get::<i64, _>("target_channel").unwrap_or_default() as u32,
                 detail: row.try_get("detail").unwrap_or_default(),
+                target_name: row.try_get("target_name").unwrap_or_default(),
+                by_self: by_self_of(&row),
                 ..Entry::default()
             };
             let expected = chain_hash(&previous, &entry);
@@ -892,7 +951,9 @@ impl AuditService {
                             .map(|id| id.to_string())
                             .unwrap_or_default(),
                         at_ms: entry.at_ms,
-                        severity: trail::severity::of(&entry.category).to_owned(),
+                        severity: trail::severity::of(&entry.category, entry.by_self).to_owned(),
+                        target_name: entry.target_name,
+                        by_self: entry.by_self,
                         category: entry.category,
                         action: entry.action,
                         actor: entry.actor_name,
@@ -1291,7 +1352,117 @@ mod tests {
         let Some(audit_envelope::Body::Page(page)) = envelope.body else {
             panic!("a page");
         };
-        assert_eq!(page.records[0].severity, "notice");
+        assert_eq!(
+            page.records[0].severity, "warning",
+            "a kick shuts somebody out"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_self_action_is_routine_and_the_same_done_to_another_is_not() {
+        // A user changing channel and a moderator dragging them read alike in
+        // the log, and both were "info".
+        let service = service().await;
+        let moved = |by_self: bool, action: &str| Entry {
+            category: trail::category::MOVE.to_owned(),
+            target_name: "Sebi2".to_owned(),
+            by_self: Some(by_self),
+            ..entry(action)
+        };
+        let _ = service.record(1, moved(true, "went")).await;
+        let _ = service.record(1, moved(false, "dragged")).await;
+        let _ = service
+            .record(
+                1,
+                Entry {
+                    category: trail::category::MOVE.to_owned(),
+                    ..entry("older")
+                },
+            )
+            .await;
+        let actions = |severity: &str| {
+            let service = Arc::clone(&service);
+            let severity = severity.to_owned();
+            async move {
+                let mut found: Vec<String> = service
+                    .query(
+                        1,
+                        &QueryRequest {
+                            severity,
+                            limit: 100,
+                            ..QueryRequest::default()
+                        },
+                    )
+                    .await
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.action)
+                    .collect();
+                found.sort();
+                found
+            }
+        };
+        assert_eq!(actions("info").await, ["older", "went"]);
+        assert_eq!(actions("notice").await, ["dragged"]);
+
+        let page = service
+            .query(
+                1,
+                &QueryRequest {
+                    limit: 100,
+                    ..QueryRequest::default()
+                },
+            )
+            .await;
+        let dragged = page
+            .entries
+            .iter()
+            .find(|entry| entry.action == "dragged")
+            .expect("kept");
+        assert_eq!(dragged.target_name, "Sebi2");
+        assert_eq!(dragged.by_self, Some(false));
+        let older = page
+            .entries
+            .iter()
+            .find(|entry| entry.action == "older")
+            .expect("kept");
+        assert_eq!(older.by_self, None, "unknown stays unknown");
+    }
+
+    #[tokio::test]
+    async fn the_chain_holds_across_entries_with_and_without_a_target() {
+        // The new fields join the hash only when set, so a chain begun before
+        // them still verifies after them.
+        let service = service().await;
+        let _ = service.record(1, entry("before")).await;
+        let _ = service
+            .record(
+                1,
+                Entry {
+                    target_name: "Sebi2".to_owned(),
+                    by_self: Some(true),
+                    ..entry("after")
+                },
+            )
+            .await;
+        let result = service.verify(1).await;
+        assert!(result.intact, "the chain must verify");
+        assert_eq!(result.checked, 2);
+    }
+
+    #[test]
+    fn an_older_entry_hashes_as_it_always_did() {
+        let plain = entry("x");
+        let mut hasher = Sha256::new();
+        hasher.update(b"prev");
+        hasher.update(plain.at_ms.to_be_bytes());
+        hasher.update(plain.category.as_bytes());
+        hasher.update(plain.action.as_bytes());
+        hasher.update(plain.actor_name.as_bytes());
+        hasher.update(plain.target_account.to_be_bytes());
+        hasher.update(plain.target_channel.to_be_bytes());
+        hasher.update(plain.detail.as_bytes());
+        assert_eq!(chain_hash(b"prev", &plain), hasher.finalize().to_vec());
     }
 
     /// One client frame carrying `body`.

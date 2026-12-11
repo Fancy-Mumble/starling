@@ -126,6 +126,8 @@ impl SessionLifecycleService {
                 )
                 .target_account(target.account.unwrap_or_default())
                 .target_channel(target.channel)
+                .target_name(target.name.clone())
+                .by_self(target.session == inbound.session)
                 .detail(target.name.clone()),
         );
     }
@@ -1232,6 +1234,10 @@ impl SessionLifecycleService {
                 )
                 .target_account(subject.account.unwrap_or_default())
                 .target_channel(target)
+                .target_name(subject.name.clone())
+                // A user changing channel, or somebody moved by a moderator:
+                // the difference an operator reading the log needs at once.
+                .by_self(moved == inbound.session)
                 .detail(format!("{}: {} -> {target}", subject.name, subject.channel)),
         );
 
@@ -1822,6 +1828,8 @@ impl SessionLifecycleService {
             .actor(session_actor(inbound.session), who.name.clone())
             .target_account(who.account.unwrap_or_default())
             .target_channel(who.channel)
+            .target_name(who.name.clone())
+            .by_self(true)
             .detail(who.name.clone());
         if !body.is_empty() {
             record = record.attach(what.kind(), profile_subject(who), body.to_vec());

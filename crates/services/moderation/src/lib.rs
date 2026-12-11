@@ -315,8 +315,15 @@ impl Moderation for ModerationRpc {
         );
         self.0.trail.record(
             scope,
+            // The banned user's name was recorded as the actor's, so the log
+            // read as though they had banned somebody.
             Record::new(trail::category::BAN, "issued")
-                .actor(req.actor.clone().unwrap_or_default(), ban.name.clone())
+                .actor(
+                    req.actor.clone().unwrap_or_default(),
+                    describe_actor(req.actor.as_ref()),
+                )
+                .target_name(ban.name.clone())
+                .by_self(false)
                 .detail(if ban.duration_s == 0 {
                     format!("permanent: {}", ban.reason)
                 } else {
@@ -386,7 +393,11 @@ impl Moderation for ModerationRpc {
         self.0.trail.record(
             0,
             Record::new(trail::category::KICK, "kicked")
-                .actor(req.actor.clone().unwrap_or_default(), String::new())
+                .actor(
+                    req.actor.clone().unwrap_or_default(),
+                    describe_actor(req.actor.as_ref()),
+                )
+                .by_self(false)
                 .detail(req.reason.clone()),
         );
         // A kick is a disconnect and nothing else: the client reconnects, and
@@ -496,8 +507,13 @@ impl ModerationService {
                 },
                 if banning { "banned" } else { "kicked" },
             )
-            .actor(session_actor(inbound.session), String::new())
+            .actor(
+                session_actor(inbound.session),
+                everyone.name_of(inbound.session).unwrap_or_default(),
+            )
             .target_account(target.account)
+            .target_name(target.name.clone())
+            .by_self(false)
             .detail(format!("{}: {reason}", target.name)),
         );
 

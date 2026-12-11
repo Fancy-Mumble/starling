@@ -325,6 +325,8 @@ impl UserData for UserdataRpc {
                     Record::new(trail::category::REGISTER, "registered")
                         .actor(req.actor.clone().unwrap_or_default(), String::new())
                         .target_account(account.id)
+                        .target_name(account.name.clone())
+                        .by_self(false)
                         .detail(account.name.clone()),
                 );
                 Ok(Response::new(account))
