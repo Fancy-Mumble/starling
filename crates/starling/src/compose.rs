@@ -305,7 +305,11 @@ async fn run_until_gateway_stops(
                     note_service_end(logger, true, name, outcome);
                     services.replace(name, watch);
                 } else {
-                    note_service_end(logger, false, name, outcome);
+                    // `SIGTERM` raises the drain for every service at once, and
+                    // most of them end before the gateway has let its clients
+                    // go. That is a stop somebody asked for, not an early one.
+                    let draining = services.shutdown.is_draining();
+                    note_service_end(logger, draining, name, outcome);
                 }
             }
         }
@@ -737,5 +741,70 @@ mod tests {
             pchat.enabled = false;
         }
         assert!(!enabled(&config, "pchat"));
+    }
+
+    /// What is recorded when one service ends, `drained` or not, while the
+    /// gateway is still up.
+    async fn recorded_when_a_service_ends(drained: bool) -> Vec<String> {
+        let sink = starling_runtime::log::MemorySink::new(16);
+        let records = sink.handle();
+        let (logger, _writer) = Logger::spawn(Box::new(sink), 16);
+        let config = Arc::new(Config::with_defaults(Path::new("/run/starling")));
+        let shutdown = Shutdown::new();
+        let (control, mut restarts) = ServiceControl::channel();
+        let mut services = Services {
+            config: Arc::clone(&config),
+            broker: Broker::new(),
+            logger: logger.clone(),
+            cell: ConfigCell::fixed(config),
+            health: starling_runtime::health::Health::new(),
+            control,
+            shutdown: shutdown.clone(),
+            running: HashMap::new(),
+            restarting: HashMap::new(),
+        };
+        if drained {
+            shutdown.drain();
+        }
+        let mut watch = ServiceWatch::new();
+        let (ended, service_ended) = tokio::sync::oneshot::channel::<()>();
+        let _ = watch.spawn(async move {
+            // Dropped as the task returns, which is what the gateway waits for.
+            let _ended = ended;
+            ("text", Ok(Ok(())))
+        });
+        let gateway = tokio::spawn(async move {
+            let _ = service_ended.await;
+            // Long enough for the watch to be polled with the service's end.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Ok(())
+        });
+        run_until_gateway_stops(gateway, &mut watch, &mut services, &mut restarts, &logger)
+            .await
+            .expect("the gateway stopped well");
+        assert!(watch.is_empty(), "the service's end was not looked at");
+        assert!(logger.flush_blocking(std::time::Duration::from_secs(2)));
+        records
+            .recent(16)
+            .into_iter()
+            .map(|event| event.message)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_service_that_ends_in_a_drain_did_not_stop_early() {
+        // What every `systemctl stop` used to write, once a service.
+        assert_eq!(
+            recorded_when_a_service_ends(true).await,
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_that_ends_unasked_is_still_recorded() {
+        assert_eq!(
+            recorded_when_a_service_ends(false).await,
+            ["service stopped early"]
+        );
     }
 }
