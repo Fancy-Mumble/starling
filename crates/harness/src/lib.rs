@@ -1151,10 +1151,7 @@ impl Client {
     /// Put one framed control message on the wire.
     pub async fn send(&mut self, type_id: u16, message: &impl prost::Message) {
         let frame = codec::frame(type_id, &message.encode_to_vec());
-        self.stream
-            .write_all(&frame)
-            .await
-            .expect("the connection is still open");
+        self.write(&frame).await;
     }
 
     /// Send an already-encoded payload, for the types that are not protobuf.
@@ -1163,8 +1160,22 @@ impl Client {
     /// message, which is exactly why it needs its own door.
     pub async fn send_raw(&mut self, type_id: u16, payload: &[u8]) {
         let frame = codec::frame(type_id, payload);
+        self.write(&frame).await;
+    }
+
+    /// Write `frame`, all of it.
+    ///
+    /// Flushed, because `write_all` on a TLS stream is done once rustls has the
+    /// bytes, not once the socket does: what the socket had no room for stays
+    /// behind until the next write. A 140 KB frame lost its end that way on
+    /// Windows, whose socket buffers are small, and the server waited for it.
+    async fn write(&mut self, frame: &[u8]) {
         self.stream
-            .write_all(&frame)
+            .write_all(frame)
+            .await
+            .expect("the connection is still open");
+        self.stream
+            .flush()
             .await
             .expect("the connection is still open");
     }
