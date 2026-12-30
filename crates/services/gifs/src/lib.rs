@@ -872,6 +872,12 @@ mod tests {
 
     /// `service` with the media proxy switched on.
     pub(crate) fn proxying(mut service: GifsService) -> GifsService {
+        // The default holds nothing, and a picture a test has stored is then
+        // fetched from the provider instead.
+        service.pictures = Mutex::new(PictureCache {
+            cap: 1024 * 1024,
+            ..PictureCache::default()
+        });
         service.proxy = Some(ProxyConfig {
             secret: b"secret".to_vec(),
             // A trailing slash, as an operator will sometimes write it.
